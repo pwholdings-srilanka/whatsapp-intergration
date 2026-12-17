@@ -1,0 +1,8 @@
+{ "code": 0, "message": "success",
+  "customerpayments": [
+    { "payment_id": "460000000042001", "payment_number": "PR-00045", "invoice_numbers": "INV-000231", "date": "2026-12-15",
+      "customer_id": "460000000026050", "customer_name": "Lanka Hardware", "reference_number": "HNB-77821",
+      "last_modified_time": "2026-12-15T10:00:00+0530",
+      "payment_mode": "Bank Transfer", "amount": 1116250, "bcy_amount": 1116250, "location_id": "", "location_name": "", "tags": [] }
+  ],
+  "page_context": { "page": 1, "per_page": 200, "has_more_page": false } }

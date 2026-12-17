@@ -1,0 +1,6 @@
+{ "code": 0, "message": "success",
+  "payment": { "payment_id": "460000000042001", "payment_number": "PR-00045", "customer_id": "460000000026050",
+    "customer_name": "Lanka Hardware", "payment_mode": "Bank Transfer", "date": "2026-12-15", "reference_number": "HNB-77821",
+    "amount": 1116250, "currency_code": "LKR",
+    "invoices": [ { "invoice_id": "460000000031001", "invoice_number": "INV-000231", "date": "2026-11-02", "invoice_amount": 816250,
+                    "amount_applied": 816250, "balance_amount": 0 } ] } }

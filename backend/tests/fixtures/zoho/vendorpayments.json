@@ -1,0 +1,7 @@
+{ "code": 0, "message": "success",
+  "vendorpayments": [
+    { "payment_id": "460000000043001", "payment_number": "PM-00009", "date": "2026-12-14", "payment_mode": "Cash", "amount": 50000,
+      "vendor_id": "460000000026090", "vendor_name": "Kandy Packaging", "reference_number": "CSH-12",
+      "last_modified_time": "2026-12-14T15:00:00+0530", "bill_numbers": "BILL-0012", "balance": 0 }
+  ],
+  "page_context": { "page": 1, "per_page": 200, "has_more_page": false } }

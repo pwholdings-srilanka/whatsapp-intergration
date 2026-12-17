@@ -1,0 +1,43 @@
+# dependencies
+node_modules/
+.pnpm-store/
+
+# env and secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# build output
+dist/
+build/
+.next/
+out/
+.vercel/
+.netlify/
+coverage/
+next-env.d.ts
+
+# supabase local
+supabase/.temp/
+supabase/.branches/
+
+# logs and caches
+*.log
+npm-debug.log*
+yarn-debug.log*
+pnpm-debug.log*
+.cache/
+.eslintcache
+*.tsbuildinfo
+
+# OS and editor
+.DS_Store
+Thumbs.db
+.vscode/*
+!.vscode/extensions.json
+.idea/
+
+# Claude Code: keep project skills, ignore personal settings
+.claude/settings.local.json
