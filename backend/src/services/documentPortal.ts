@@ -9,6 +9,7 @@ import { DOC_TYPES, isoDate, num, str, type DocType } from "../zoho/modules/type
 import { docStates } from "./documentSync.js";
 import { BOOKS_HOST, INVOICE_VIEWS, type InvoiceView, type SendStatus } from "./portal.js";
 import { classifySendError, pdfFileName } from "./send.js";
+import { paymentVoucherPdf } from "./paymentVoucher.js";
 import { orgZohoAccess } from "./zoho.js";
 
 /**
@@ -284,12 +285,25 @@ function zohoHttpError(err: unknown, noun: string): never {
   throw new HttpError(e.code === "zoho_not_found" ? 404 : e.retry ? 502 : 409, e.message.replace(" Trying again.", ""), { reason: e.code });
 }
 
-/** The document's PDF from Zoho (nothing is changed in Zoho). */
+/** The name on a Payment Voucher: the Zoho organization's name, else the company's. */
+async function companyName(db: Db, orgId: string) {
+  const { rows } = await db.query<{ n: string | null }>(
+    "select coalesce(o.zoho_org_name, c.name) as n from zoho_orgs o join companies c on c.id = o.company_id where o.id = $1",
+    [orgId],
+  );
+  return rows[0]?.n ?? "";
+}
+
+/** The document's PDF (nothing is changed in Zoho). Payments made: the company's Payment Voucher. */
 export async function documentPdf(db: Db, env: Env, orgId: string, id: string, zoho: ZohoTest = {}) {
   const doc = await findRow(db, orgId, id);
   const a = ADAPTERS[doc.docType];
   try {
-    const pdf = await (await portalClient(db, env, orgId, zoho)).recordPdf(a.path, doc.zohoId);
+    const client = await portalClient(db, env, orgId, zoho);
+    const pdf =
+      doc.docType === "vendorpayment"
+        ? await paymentVoucherPdf(client, doc.zohoId, await companyName(db, orgId), doc.currency)
+        : await client.recordPdf(a.path, doc.zohoId);
     return { pdf, fileName: pdfFileName(a.filePrefix, doc.number) };
   } catch (err) {
     zohoHttpError(err, a.noun);

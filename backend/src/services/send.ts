@@ -21,7 +21,9 @@ import type { JobQueue, SendJob } from "./queue.js";
 import { bindFiles, checkFilesForSend, FILE_MIME, readBatchFiles, releaseBatchFiles, type BatchFile } from "./sendFiles.js";
 import { forgetTypedNumber, holdTypedNumber, typedNumber } from "./typedNumbers.js";
 import type { WaSessions } from "./waSessions.js";
+import { paymentVoucherPdf, VoucherDataError } from "./paymentVoucher.js";
 import { orgZohoAccess } from "./zoho.js";
+import { vendorpayments } from "../zoho/modules/vendorpayments.js";
 
 /**
  * Sending invoices and other documents (quotations, orders, payments) on WhatsApp from the
@@ -457,6 +459,7 @@ export function classifySendError(err: unknown, noun = "invoice"): SendError {
   if (err instanceof HttpError && err.extra.reason === "wa_not_connected") {
     return new SendError("WhatsApp isn't connected. Open Settings → WhatsApp to reconnect.", true, "wa_offline");
   }
+  if (err instanceof VoucherDataError) return new SendError(`Couldn't make the payment voucher: ${err.message}`, false, "voucher_data");
   if (err instanceof ZohoAuthError) return new SendError("Zoho Books rejected the connection. Connect Zoho Books again.", false, "zoho_auth");
   if (err instanceof HttpError) {
     const reason = err.extra.reason;
@@ -544,6 +547,10 @@ interface Claimed {
   pdfPath: string | null;
   /** "invoice", "quotation", ... for messages. */
   noun: string;
+  /** Heading of the Payment Voucher (payments made). */
+  companyName?: string;
+  /** The document's currency, if Zoho's record has none. */
+  currency?: string | null;
   /** The job asked for a typed number, and it was no longer held (e.g. the API restarted). */
   typedLost?: boolean;
 }
@@ -810,6 +817,8 @@ export class SendWorker {
       fileName: pdfFileName(a.filePrefix, r.doc_number),
       pdfPath: a.path,
       noun: a.noun,
+      companyName: r.company_name,
+      currency: r.currency,
     };
   }
 
@@ -955,6 +964,8 @@ export class SendWorker {
       },
       ...this.deps.zoho,
     });
+    // Payments made go out as the company's own Payment Voucher, not Zoho's payment advice.
+    if (row.pdfPath === vendorpayments.path) return paymentVoucherPdf(client, row.zohoId, row.companyName ?? "", row.currency);
     if (row.pdfPath) return client.recordPdf(row.pdfPath, row.zohoId);
     if (job.zohoTemplateId) await client.setInvoiceTemplate(row.zohoId, job.zohoTemplateId);
     return client.invoicePdf(row.zohoId);

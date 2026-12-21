@@ -1,0 +1,7 @@
+{ "code": 0, "message": "success",
+  "vendorpayment": { "payment_id": "460000000043001", "payment_number": "PM-00009", "date": "2026-12-14", "payment_mode": "Cheque",
+    "vendor_id": "460000000026090", "vendor_name": "Kandy Packaging", "reference_number": "CSH-12",
+    "description": "GRN 002 - second payment", "paid_through_account_name": "Amana JBB-0010539512002",
+    "check_details": { "check_number": "000451" }, "amount": 50000, "currency_code": "LKR", "bank_charges": 0,
+    "bills": [ { "bill_id": "460000000035001", "bill_number": "BILL-0012", "date": "2026-12-01", "total": 50000,
+                 "amount_applied": 50000, "balance": 0 } ] } }

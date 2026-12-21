@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import request from "supertest";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createApp } from "../src/app.js";
@@ -43,6 +44,7 @@ class FakeWa {
 
 let zcalls: { method: string; path: string; query: URLSearchParams }[];
 let zohoMode: "ok" | "missing";
+let vendorPaymentPatch: Record<string, unknown>;
 const PDF = Buffer.from("%PDF-1.4 fake document");
 
 function fakeFetch(input: string | URL | Request, init: RequestInit = {}): Promise<Response> {
@@ -51,6 +53,10 @@ function fakeFetch(input: string | URL | Request, init: RequestInit = {}): Promi
   zcalls.push({ method: init.method ?? "GET", path: url.pathname, query: url.searchParams });
   if (zohoMode === "missing") return Promise.resolve(Response.json({ code: 1002, message: "does not exist" }, { status: 404 }));
   if (url.searchParams.get("accept") === "pdf") return Promise.resolve(new Response(PDF, { headers: { "content-type": "application/pdf" } }));
+  if (url.pathname.startsWith("/books/v3/vendorpayments/")) {
+    const record = JSON.parse(readFileSync(new URL("./fixtures/zoho/vendorpayment-record.json", import.meta.url), "utf8"));
+    return Promise.resolve(Response.json({ ...record, vendorpayment: { ...record.vendorpayment, ...vendorPaymentPatch } }));
+  }
   return Promise.resolve(Response.json({ code: 1002 }, { status: 404 }));
 }
 
@@ -69,6 +75,7 @@ beforeEach(async () => {
   app = createApp({ env, db, jobs, wa: wa as unknown as WaSessions });
   zcalls = [];
   zohoMode = "ok";
+  vendorPaymentPatch = {};
   resetZohoThrottle();
   vi.stubGlobal("fetch", vi.fn(fakeFetch));
 });
@@ -307,7 +314,7 @@ describe("sending a document (the wa.send job)", () => {
 
     expect(zcalls.map((c) => [c.path, c.query.get("accept")])).toEqual([
       ["/books/v3/estimates/46QT-00031", "pdf"],
-      ["/books/v3/vendorpayments/46PM-00009", "pdf"],
+      ["/books/v3/vendorpayments/46PM-00009", null], // the payment record, for the Payment Voucher
     ]);
     expect(zcalls.every((c) => c.method === "GET")).toBe(true); // nothing is changed in Zoho
     expect(wa.sent.map((s) => [s.jid, s.content.fileName, s.content.mimetype])).toEqual([
@@ -318,6 +325,11 @@ describe("sending a document (the wa.send job)", () => {
       /^Hello Ceylon Spice Co\., quotation QT-00031 for LKR 485,000, valid until 18 Dec 2026\. Spice export Q1 – Docs \d+$/,
     );
     expect(wa.sent[1]!.content.caption).toBe("Hello Kandy Packaging, we paid LKR 485,000 on 12 Dec 2026 (Cash). PM-00009");
+    // The payment goes out as the company's Payment Voucher, not Zoho's PDF.
+    const voucher = wa.sent[1]!.content.document as Buffer;
+    expect(voucher.subarray(0, 5).toString()).toBe("%PDF-");
+    expect(voucher.equals(PDF)).toBe(false);
+    expect(wa.sent[0]!.content.document).toEqual(PDF);
     expect(await row(q)).toMatchObject({ send_status: "sent", last_wa_message_id: "DOCMSG1", last_error: null });
     expect((await events(q)).map((e) => [e.status, e.invoice_id])).toEqual([
       ["queued", null],
@@ -346,6 +358,19 @@ describe("sending a document (the wa.send job)", () => {
     // Failed documents can be sent again.
     const retry = await company.post("/api/app/documents/send").send({ docType: "estimate", documentIds: [q], body: QUOTE });
     expect(retry.body.queued).toBe(1);
+  });
+
+  it("a payment that can't make a voucher fails with the reason and isn't retried", async () => {
+    const { company, doc } = await setup();
+    const pm = await doc({ type: "vendorpayment", n: "PM-00009", phone: "+94773333333", due: null });
+    await company.post("/api/app/documents/send").send({ docType: "vendorpayment", documentIds: [pm], body: "Paid {payment_number}" });
+    vendorPaymentPatch = { amount: 0 };
+    expect(await worker().process(jobs.sends[0]!.job)).toBe("failed");
+    expect(await row(pm)).toMatchObject({
+      send_status: "failed",
+      last_error: "Couldn't make the payment voucher: The payment amount is zero. Check the payment in Zoho Books.",
+    });
+    expect(wa.sent).toHaveLength(0);
   });
 
   it("an undone document is not sent, and lost sends are marked failed", async () => {
