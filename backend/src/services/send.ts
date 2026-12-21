@@ -521,7 +521,26 @@ export async function applyReceipt(db: Db, companyId: string, messageId: string,
     );
     return true;
   }
-  return false;
+  return applyBroadcastReceipt(db, companyId, messageId, status);
+}
+
+/** The same for a broadcast message: sent → delivered → read, never backwards. */
+async function applyBroadcastReceipt(db: Db, companyId: string, messageId: string, status: ReceiptStatus): Promise<boolean> {
+  const { rows } = await db.query<{ id: string }>("select id from broadcast_recipients where company_id = $1 and wa_message_id = $2", [
+    companyId,
+    messageId,
+  ]);
+  if (!rows[0]) return false;
+  const allowed: Record<ReceiptStatus, string[]> = { sent: [], delivered: ["sent"], read: ["sent", "delivered"], failed: ["sent", "delivered"] };
+  if (allowed[status].length) {
+    await db.query(
+      `update broadcast_recipients set status = $3,
+              error = case when $3 = 'failed' then 'WhatsApp couldn''t deliver the message.' else error end
+        where id = $1 and company_id = $2 and status = any($4)`,
+      [rows[0].id, companyId, status, allowed[status]],
+    );
+  }
+  return true;
 }
 
 type Log = { info: (o: object, m: string) => void; warn: (o: object, m: string) => void; error: (o: object, m: string) => void };
@@ -634,6 +653,12 @@ export class SendWorker {
     } catch (err) {
       this.deps.log?.error({ err: (err as Error).name, companyId }, "whatsapp receipt failed");
     }
+  }
+
+  /** Applies receipts that arrived before this message id was saved (used by the broadcast sender too). */
+  async flushEarly(messageId: string) {
+    for (const e of this.early.get(messageId) ?? []) await applyReceipt(this.db, e.companyId, messageId, e.status);
+    this.early.delete(messageId);
   }
 
   /** One job. Never throws for send problems: they are saved on the invoice or document. */
@@ -911,8 +936,7 @@ export class SendWorker {
          on conflict (wa_message_id, status) do nothing`,
         [job.companyId, id, messageId],
       );
-      for (const e of this.early.get(messageId) ?? []) await applyReceipt(db, e.companyId, messageId, e.status);
-      this.early.delete(messageId);
+      await this.flushEarly(messageId);
     } catch (err) {
       this.deps.log?.error({ companyId: job.companyId, err: (err as Error).message?.slice(0, 200) }, `${kind} sent but not saved`);
     }

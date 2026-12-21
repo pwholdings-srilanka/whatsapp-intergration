@@ -42,6 +42,12 @@ const EnvSchema = z
       .string()
       .optional()
       .transform((v) => (v?.trim() ? v.replace(/\\n/g, "\n") : undefined)),
+    /**
+     * Most connections this process opens: the API pool and pg-boss. Two processes on one
+     * database must fit the Supabase session pooler together (15 on the smallest plan).
+     */
+    DATABASE_POOL_MAX: int(10),
+    JOBS_POOL_MAX: int(3),
 
     // ── Secrets ──
     PASSCODE_PEPPER: z.string().min(32, "use at least 32 random bytes"),
@@ -93,6 +99,12 @@ const EnvSchema = z
     ZOHO_SYNC_INTERVAL_MINUTES: int(30, 0),
     /** Run background job workers (sync, sending) in this process. false = only enqueue. */
     WORKERS_ENABLED: bool.default(true),
+    /**
+     * Open WhatsApp links in this process. false = no link is opened, restored or logged out here,
+     * for a second instance (e.g. localhost) on the live database: two processes holding the
+     * same WhatsApp session push each other off.
+     */
+    WHATSAPP_ENABLED: bool.default(true),
     /** Seconds before a queued send really starts, so "Undo" works. */
     WA_SEND_UNDO_SECONDS: int(8, 0),
     /** Sends from one company go one at a time, a random 10-20 s apart (lowers the risk of a ban). */
@@ -100,6 +112,29 @@ const EnvSchema = z
     WA_SEND_MAX_GAP_SECONDS: int(20, 1),
     /** Invoices one company may send in any 24 hours. */
     WA_DAILY_SEND_LIMIT: int(200),
+
+    // ── Broadcasts (same WhatsApp number as invoices: paced to lower the risk of a ban) ──
+    /** Broadcast messages one company may send in any 24 hours (on top of invoices). */
+    BROADCAST_DAILY_LIMIT: int(100),
+    /** Messages per batch (each batch ±1/6 at random), then a break of about BROADCAST_BREAK_MINUTES. */
+    BROADCAST_BATCH_SIZE: int(30),
+    BROADCAST_BREAK_MINUTES: int(60),
+    /** Random gap between two broadcast messages. */
+    BROADCAST_MIN_GAP_SECONDS: int(30),
+    BROADCAST_MAX_GAP_SECONDS: int(90),
+    /** Broadcasts go out only between these hours (APP_TIMEZONE): from START:00 up to END:00. */
+    BROADCAST_START_HOUR: int(8, 0),
+    BROADCAST_END_HOUR: int(20, 1),
+    /** Failed messages in a row that pause a broadcast. */
+    BROADCAST_PAUSE_AFTER_FAILURES: int(5),
+  })
+  .refine((e) => e.BROADCAST_MAX_GAP_SECONDS >= e.BROADCAST_MIN_GAP_SECONDS, {
+    message: "must be at least BROADCAST_MIN_GAP_SECONDS",
+    path: ["BROADCAST_MAX_GAP_SECONDS"],
+  })
+  .refine((e) => e.BROADCAST_START_HOUR < e.BROADCAST_END_HOUR && e.BROADCAST_END_HOUR <= 24, {
+    message: "must be after BROADCAST_START_HOUR and at most 24",
+    path: ["BROADCAST_END_HOUR"],
   })
   .refine((e) => e.WA_SEND_MAX_GAP_SECONDS >= e.WA_SEND_MIN_GAP_SECONDS, {
     message: "must be at least WA_SEND_MIN_GAP_SECONDS",

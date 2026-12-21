@@ -25,8 +25,11 @@ export interface AppDeps {
   jobs?: JobQueue;
 }
 
-/** Upload parts of a file sent with a message (parsed with a larger limit by their route). */
-const UPLOAD_PART_PATH = /^\/api\/app\/send-files\/[^/]+\/parts$/;
+/**
+ * Bodies parsed with a larger limit by their own route, after the session check: upload parts of
+ * a file sent with a message, an Excel file of numbers, and a broadcast's list of numbers.
+ */
+const UPLOAD_PART_PATH = /^\/api\/app\/(send-files\/[^/]+\/parts|broadcast\/import|broadcasts)$/;
 
 /**
  * CSRF guard: state-changing requests must be JSON. Browsers can't send a cross-site

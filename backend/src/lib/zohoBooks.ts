@@ -47,6 +47,11 @@ export interface ZohoContactPhone {
   /** The number to use: primary contact person's mobile, then the contact's mobile, then phone. */
   phone: string | null;
   last_modified_time: string | null;
+  /** From the contacts list (not from GET /contacts/{id}). */
+  contact_name?: string | null;
+  company_name?: string | null;
+  /** "active" or "inactive". */
+  status?: string | null;
 }
 
 export interface ZohoBooksOptions {
@@ -279,7 +284,14 @@ export class ZohoBooksClient {
     for (const c of list) {
       const id = str(c.contact_id);
       if (!id) continue;
-      contacts.push({ contact_id: id, phone: pickPhone(null, c), last_modified_time: str(c.last_modified_time) });
+      contacts.push({
+        contact_id: id,
+        phone: pickPhone(null, c),
+        last_modified_time: str(c.last_modified_time),
+        contact_name: str(c.contact_name),
+        company_name: str(c.company_name),
+        status: str(c.status),
+      });
     }
     return { contacts, hasMore: hasMore(body) };
   }

@@ -19,13 +19,13 @@ export function dbSsl(env: Pick<Env, "DATABASE_SSL" | "DATABASE_CA_CERT">): pg.C
   return env.DATABASE_CA_CERT ? { ca: env.DATABASE_CA_CERT, rejectUnauthorized: true } : { rejectUnauthorized: false };
 }
 
-export function getPool(env: Pick<Env, "DATABASE_URL" | "DATABASE_SSL" | "DATABASE_CA_CERT">): pg.Pool {
+export function getPool(env: Pick<Env, "DATABASE_URL" | "DATABASE_SSL" | "DATABASE_CA_CERT"> & Partial<Pick<Env, "DATABASE_POOL_MAX">>): pg.Pool {
   if (!pool) {
     pool = new pg.Pool({
       connectionString: env.DATABASE_URL,
       ssl: dbSsl(env),
       // At most 10 (+ up to 3 for pg-boss): within the Supabase session pooler's limit (15 on the smallest plan).
-      max: 10,
+      max: env.DATABASE_POOL_MAX ?? 10,
       // Idle connections stay open: opening one costs ~2.5 s over a long network path (TLS + pooler),
       // and one page load runs up to ~10 queries at once. Closing them after 30 s idle made the next
       // click wait ~3 s. A connection the network drops is removed (see the error handler below).
@@ -50,7 +50,7 @@ export function getPool(env: Pick<Env, "DATABASE_URL" | "DATABASE_SSL" | "DATABA
 
 /** Opens connections at start (they then stay open), so the first page load doesn't wait for them. */
 export async function warmPool(p: pg.Pool): Promise<void> {
-  const clients = await Promise.all(Array.from({ length: POOL_WARM }, () => p.connect()));
+  const clients = await Promise.all(Array.from({ length: Math.min(POOL_WARM, p.options.max ?? POOL_WARM) }, () => p.connect()));
   for (const c of clients) c.release();
 }
 

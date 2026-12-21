@@ -209,7 +209,8 @@ export async function readBatchFiles(db: Db, env: Env, companyId: string, batchI
 
 const PENDING = (alias: string) => `
   not exists (select 1 from invoices where company_id = ${alias}.company_id and send_batch_id = ${alias}.batch_id and send_status in ('queued', 'sending'))
-  and not exists (select 1 from documents where company_id = ${alias}.company_id and send_batch_id = ${alias}.batch_id and send_status in ('queued', 'sending'))`;
+  and not exists (select 1 from documents where company_id = ${alias}.company_id and send_batch_id = ${alias}.batch_id and send_status in ('queued', 'sending'))
+  and not exists (select 1 from broadcasts where company_id = ${alias}.company_id and id = ${alias}.batch_id and status in ('sending', 'paused'))`;
 
 /** Deletes the batch's files once nothing in it is still waiting to go (sent, failed or undone). */
 export async function releaseBatchFiles(db: Db, companyId: string, batchId: string): Promise<number> {
@@ -222,14 +223,17 @@ export async function releaseBatchFiles(db: Db, companyId: string, batchId: stri
 
 /**
  * The periodic clean-up: uploads never used after 24 hours, files of batches with nothing left to
- * send (after an hour, in case a release was missed), and anything older than 7 days.
+ * send (after an hour, in case a release was missed), and anything older than 7 days (30 days for
+ * a broadcast still going: its daily limit can spread it over many days).
  */
 export async function sweepSendFiles(db: Db): Promise<number> {
   const { rows } = await db.query(
     `delete from send_files f
       where (f.batch_id is null and f.created_at < now() - interval '24 hours')
          or (f.batch_id is not null and f.created_at < now() - interval '1 hour' and ${PENDING("f")})
-         or f.created_at < now() - interval '7 days'
+         or (f.created_at < now() - interval '7 days'
+             and not exists (select 1 from broadcasts b where b.company_id = f.company_id and b.id = f.batch_id and b.status in ('sending', 'paused')))
+         or f.created_at < now() - interval '30 days'
       returning id`,
   );
   return rows.length;

@@ -51,6 +51,7 @@ export interface WaSocket {
     on(event: "connection.update", fn: (u: Partial<ConnectionState>) => void): void;
     on(event: "creds.update", fn: () => void): void;
     on(event: "messages.update", fn: (u: WAMessageUpdate[]) => void): void;
+    on(event: "messages.upsert", fn: (u: { messages: WAMessage[]; type: string }) => void): void;
   };
   user?: { id: string; name?: string; verifiedName?: string } | undefined;
   sendMessage(jid: string, content: AnyMessageContent): Promise<WAMessage | undefined>;
@@ -61,6 +62,27 @@ export interface WaSocket {
 
 /** A receipt for a message this portal sent: WhatsApp's status number (2 sent, 3 delivered, 4 read, 5 played, 0 error). */
 export type WaStatusListener = (companyId: string, messageId: string, status: number) => void;
+
+/** A text message someone sent to the company's number: their number (E.164) and the text. */
+export type WaIncomingListener = (companyId: string, from: string, text: string) => void;
+
+/**
+ * The sender's phone number of an incoming message. With WhatsApp's private ids (@lid) the
+ * number is in the key's alternate jid, when WhatsApp gives it.
+ */
+export function incomingPhone(key: WAMessage["key"] | null | undefined): string | null {
+  const k = (key ?? {}) as Record<string, unknown>;
+  for (const jid of [k.remoteJid, k.remoteJidAlt, k.senderPn]) {
+    if (typeof jid === "string" && jid.endsWith("@s.whatsapp.net")) return phoneFromJid(jid);
+  }
+  return null;
+}
+
+/** The plain text of a message (typed text only: no captions, buttons or media). */
+export function incomingText(m: WAMessage): string | null {
+  const t = m.message?.conversation ?? m.message?.extendedTextMessage?.text;
+  return typeof t === "string" ? t : null;
+}
 
 export type WaSocketFactory = (opts: { auth: AuthenticationState; logger: Logger; version?: WAVersion }) => WaSocket;
 
@@ -128,6 +150,8 @@ export class WaSessions {
   private libLogger: Logger = pino({ level: "silent" });
   /** Called for delivery receipts of messages sent from the portal (set by the send service). */
   onMessageStatus: WaStatusListener | null = null;
+  /** Called for text messages people send to the company's number (set by the broadcast service: STOP). */
+  onIncomingText: WaIncomingListener | null = null;
 
   constructor(
     private db: Db,
@@ -144,8 +168,18 @@ export class WaSessions {
     return { state: (await hasWaSession(this.db, companyId)) ? "offline" : "not_linked", qr: null, qrExpired: false };
   }
 
+  /** WhatsApp is turned off in this process (WHATSAPP_ENABLED=false): another instance holds the links. */
+  private assertEnabled() {
+    if (!this.env.WHATSAPP_ENABLED) {
+      throw new HttpError(409, "WhatsApp is turned off on this server (WHATSAPP_ENABLED=false). Use the live portal to connect or disconnect it.", {
+        reason: "wa_disabled",
+      });
+    }
+  }
+
   /** Starts a QR pairing, or reopens a stored session. Safe to call repeatedly. */
   async connect(companyId: string): Promise<WaLive> {
+    this.assertEnabled();
     const s = this.sessions.get(companyId);
     if (s && ["starting", "qr", "connected", "reconnecting"].includes(s.state)) return this.live(companyId);
     await this.open(companyId);
@@ -154,12 +188,14 @@ export class WaSessions {
 
   /** Reopens a stored session (company enabled again); does nothing when the company never linked. */
   async resume(companyId: string): Promise<void> {
+    if (!this.env.WHATSAPP_ENABLED) return;
     if (this.sessions.has(companyId) || !(await hasWaSession(this.db, companyId))) return;
     await this.open(companyId);
   }
 
   /** Reconnects every stored session (API start-up). */
   async restoreAll(): Promise<number> {
+    if (!this.env.WHATSAPP_ENABLED) return 0;
     const ids = await companiesWithWaSession(this.db);
     await Promise.all(ids.map((id) => this.open(id).catch((err) => this.log.error({ err, companyId: id }, "whatsapp restore failed"))));
     return ids.length;
@@ -208,6 +244,20 @@ export class WaSessions {
           this.onMessageStatus(companyId, u.key.id, status);
         } catch (err) {
           this.log.error({ err, companyId }, "whatsapp receipt handling failed");
+        }
+      }
+    });
+    sock.ev.on("messages.upsert", ({ messages, type }) => {
+      if (gen !== s.generation || !this.onIncomingText || type !== "notify") return;
+      for (const m of messages ?? []) {
+        if (m.key?.fromMe) continue;
+        const from = incomingPhone(m.key);
+        const text = incomingText(m);
+        if (!from || text === null) continue;
+        try {
+          this.onIncomingText(companyId, from, text);
+        } catch (err) {
+          this.log.error({ err, companyId }, "whatsapp incoming message handling failed");
         }
       }
     });
@@ -309,6 +359,8 @@ export class WaSessions {
 
   /** Unlinks the device on the phone (when online) and deletes the session. */
   async logout(companyId: string): Promise<void> {
+    // The session is shared with the instance that holds the link: deleting it would unlink the phone there.
+    this.assertEnabled();
     const s = this.sessions.get(companyId);
     if (s) {
       s.closing = true;
@@ -358,6 +410,22 @@ export class WaSessions {
     const sock = this.connected(companyId);
     const [hit] = (await sock.onWhatsApp(e164.replace(/\D/g, ""))) ?? [];
     return hit?.exists ? hit.jid : null;
+  }
+
+  /**
+   * Which of these numbers (E.164) use WhatsApp, in one request to WhatsApp. A number WhatsApp
+   * doesn't mention counts as not on WhatsApp.
+   */
+  async lookupMany(companyId: string, e164s: string[]): Promise<Map<string, boolean>> {
+    const sock = this.connected(companyId);
+    const out = new Map(e164s.map((p) => [p, false]));
+    if (!e164s.length) return out;
+    const hits = (await sock.onWhatsApp(...e164s.map((p) => p.replace(/\D/g, "")))) ?? [];
+    for (const h of hits) {
+      const p = phoneFromJid(h.jid);
+      if (p && out.has(p) && h.exists) out.set(p, true);
+    }
+    return out;
   }
 
   /** Sends a message and returns WhatsApp's message id. */

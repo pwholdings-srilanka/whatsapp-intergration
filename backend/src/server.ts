@@ -38,6 +38,7 @@ async function logDbStatus(attempt = 0): Promise<void> {
       console.error(`❌ Background jobs failed to start: ${(err as Error).message}`);
     }
     // WhatsApp links need the database (session keys), so they reconnect only now.
+    if (!env.WHATSAPP_ENABLED) console.log("📵 WhatsApp is off in this process (WHATSAPP_ENABLED=false)");
     const linked = await wa.restoreAll();
     if (linked) console.log(`📱 Reconnecting WhatsApp for ${linked} compan${linked === 1 ? "y" : "ies"}`);
   } catch (err) {

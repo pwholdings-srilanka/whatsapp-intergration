@@ -14,6 +14,7 @@ import {
   type ZohoInvoice,
 } from "../lib/zohoBooks.js";
 import type { JobQueue } from "./queue.js";
+import { syncContacts, type ContactCounts } from "./contactSync.js";
 import { syncDocuments, type DocCounts } from "./documentSync.js";
 import type { DocType } from "../zoho/modules/index.js";
 import { orgZohoAccess } from "./zoho.js";
@@ -51,6 +52,8 @@ export interface SyncCounts {
   requests: number;
   /** Other documents synced in the same run (only the enabled types that ran). */
   documents?: Partial<Record<DocType, DocCounts>>;
+  /** Customers and vendors for broadcasts (only when the organization turned them on). */
+  contacts?: ContactCounts;
 }
 
 export interface SyncDeps {
@@ -216,6 +219,9 @@ export async function runSync(db: Db, env: Env, orgId: string, deps: SyncDeps = 
     zoho_full_synced_at: Date | null;
     zoho_scopes: string[] | null;
     doc_settings: unknown;
+    contacts_enabled: boolean;
+    contacts_synced_at: Date | null;
+    contacts_full_synced_at: Date | null;
     run_start: Date;
   }>(
     `update zoho_orgs set sync_state = 'running', sync_started_at = now()
@@ -223,6 +229,7 @@ export async function runSync(db: Db, env: Env, orgId: string, deps: SyncDeps = 
       returning sync_statuses, company_id,
                 (select cs.default_country from company_settings cs where cs.company_id = zoho_orgs.company_id) as default_country,
                 zoho_last_synced_at, zoho_full_synced_at, zoho_scopes, doc_settings,
+                contacts_enabled, contacts_synced_at, contacts_full_synced_at,
                 now() as run_start`,
     [orgId],
   );
@@ -295,6 +302,25 @@ export async function runSync(db: Db, env: Env, orgId: string, deps: SyncDeps = 
       if (Object.keys(docs).length) counts.documents = docs;
     } catch (err) {
       deps.log?.warn({ orgId, error: (err as Error).name }, "document sync stopped");
+    }
+
+    // Customers and vendors for broadcasts: never fail the invoices either.
+    if (s.contacts_enabled) {
+      try {
+        const fullContacts =
+          !s.contacts_synced_at ||
+          !s.contacts_full_synced_at ||
+          runStart.getTime() - new Date(s.contacts_full_synced_at).getTime() >= FULL_SYNC_EVERY_MS;
+        const contactsSince = fullContacts ? null : new Date(new Date(s.contacts_synced_at!).getTime() - OVERLAP_MS);
+        counts.contacts = await syncContacts({ db, orgId, companyId: s.company_id, country: s.default_country, client, runStart, since: contactsSince });
+        await db.query(
+          `update zoho_orgs set contacts_synced_at = $2, contacts_full_synced_at = case when $3 then $2 else contacts_full_synced_at end
+            where id = $1`,
+          [orgId, runStart, fullContacts],
+        );
+      } catch (err) {
+        deps.log?.warn({ orgId, error: (err as Error).name }, "contact sync stopped");
+      }
     }
 
     counts.requests = client.requests;

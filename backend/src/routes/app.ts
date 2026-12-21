@@ -7,6 +7,7 @@ import { sameNonce } from "../lib/oauthState.js";
 import { TEMPLATE_KINDS, placeholdersFor, unknownPlaceholders, type TemplateKind } from "../lib/messageTemplate.js";
 import { isCountry } from "../lib/phone.js";
 import { requireCompany, requireOrg } from "../middleware/session.js";
+import { broadcastRouter } from "./broadcast.js";
 import { copySyncChoices, getSyncRow, getWaRow, updateSyncRow } from "../repos/companySettings.js";
 import { createTemplate, deleteTemplate, getTemplate, listTemplates, updateTemplate } from "../repos/messageTemplates.js";
 import type { JobQueue } from "../services/queue.js";
@@ -526,6 +527,9 @@ export function appRouter(env: Env, db: Db, wa: WaSessions, jobs: JobQueue) {
     await updateSyncRow(db, oid(res), { ...body, statuses: [...new Set(body.statuses)] });
     res.json({ sync: syncView(await getSyncRow(db, oid(res))) });
   });
+
+  // ── Broadcast page ──
+  r.use(broadcastRouter(env, db, wa, jobs));
 
   return r;
 }

@@ -291,6 +291,52 @@ describe("WhatsApp QR link", () => {
     await restarted.shutdown();
   });
 
+  it("passes on text people send (for STOP), and looks up many numbers at once", async () => {
+    const { a } = await setup();
+    const sock = await link(a.agent);
+    const got: [string, string, string][] = [];
+    wa.onIncomingText = (companyId, from, text) => got.push([companyId, from, text]);
+    const upsert = (messages: unknown[], type = "notify") => {
+      for (const fn of sock.handlers["messages.upsert"] ?? []) fn({ messages, type } as never);
+    };
+    upsert([
+      { key: { remoteJid: "94772222222@s.whatsapp.net", fromMe: false, id: "A" }, message: { conversation: "STOP" } },
+      { key: { remoteJid: "123456789@lid", remoteJidAlt: "94773333333@s.whatsapp.net", fromMe: false, id: "B" }, message: { extendedTextMessage: { text: "stop" } } },
+      { key: { remoteJid: "94774444444@s.whatsapp.net", fromMe: true, id: "C" }, message: { conversation: "STOP" } }, // our own
+      { key: { remoteJid: "123456789@lid", fromMe: false, id: "D" }, message: { conversation: "STOP" } }, // number unknown
+      { key: { remoteJid: "94775555555@s.whatsapp.net", fromMe: false, id: "E" }, message: { imageMessage: {} } }, // no text
+    ]);
+    upsert([{ key: { remoteJid: "94776666666@s.whatsapp.net", fromMe: false, id: "F" }, message: { conversation: "STOP" } }], "append"); // history
+    expect(got).toEqual([
+      [a.id, "+94772222222", "STOP"],
+      [a.id, "+94773333333", "stop"],
+    ]);
+
+    sock.onWa = { "94771111111": true, "94772222222": false };
+    expect(await wa.lookupMany(a.id, ["+94771111111", "+94772222222"])).toEqual(
+      new Map([
+        ["+94771111111", true],
+        ["+94772222222", false],
+      ]),
+    );
+  });
+
+  it("with WHATSAPP_ENABLED=false, opens no link and leaves the stored session alone", async () => {
+    const { a } = await setup();
+    await link(a.agent);
+    await wa.shutdown();
+
+    const off = new WaSessions(db, testEnv({ WHATSAPP_ENABLED: "false" }), quiet, factory, async () => undefined);
+    const before = sockets.length;
+    expect(await off.restoreAll()).toBe(0);
+    await off.resume(a.id);
+    await expect(off.connect(a.id)).rejects.toMatchObject({ status: 409, extra: { reason: "wa_disabled" } });
+    await expect(off.logout(a.id)).rejects.toMatchObject({ status: 409 });
+    expect(sockets.length).toBe(before);
+    expect((await off.live(a.id)).state).toBe("offline");
+    expect((await db.query("select 1 from wa_auth_keys where company_id = $1", [a.id])).rows.length).toBeGreaterThan(0);
+  });
+
   it("pauses a disabled company's link and resumes it when enabled", async () => {
     const { a, admin } = await setup();
     const sock = await link(a.agent);
