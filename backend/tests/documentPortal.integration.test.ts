@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import request from "supertest";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createApp } from "../src/app.js";
@@ -48,7 +49,7 @@ function fakeFetch(input: string | URL | Request): Promise<Response> {
     );
   }
   if (url.pathname.startsWith("/books/v3/vendorpayments/")) {
-    return Promise.resolve(Response.json({ code: 0, vendorpayment: { bills: [{ bill_number: "BILL-0012", date: "2026-12-01", amount_applied: 50000 }] } }));
+    return Promise.resolve(Response.json(JSON.parse(readFileSync(new URL("./fixtures/zoho/vendorpayment-record.json", import.meta.url), "utf8"))));
   }
   return Promise.resolve(Response.json({ code: 1002 }, { status: 404 }));
 }
@@ -190,12 +191,21 @@ describe("one document", () => {
 
   it("streams the PDF of the right module from Zoho", async () => {
     const { company, doc } = await setup();
+    const q = await doc({ type: "estimate", n: "QT-00031" });
+    const qr = await company.get(`/api/app/documents/${q}/pdf`);
+    expect(qr.status).toBe(200);
+    expect(qr.body.toString()).toBe("%PDF-1.4 doc");
+    expect(zcalls.map((c) => [c.path, c.query.get("accept")])).toEqual([["/books/v3/estimates/4600031", "pdf"]]);
+
+    // Payments made: the company's Payment Voucher, made from the payment record (not Zoho's PDF).
+    zcalls = [];
     const pm = await doc({ type: "vendorpayment", n: "PM-00009" });
-    const r = await company.get(`/api/app/documents/${pm}/pdf?download=1`);
+    const r = await company.get(`/api/app/documents/${pm}/pdf?download=1`).buffer(true);
     expect(r.status).toBe(200);
     expect(r.headers["content-type"]).toBe("application/pdf");
     expect(r.headers["content-disposition"]).toBe('attachment; filename="PaymentAdvice-PM-00009.pdf"');
-    expect(zcalls.map((c) => [c.path, c.query.get("accept")])).toEqual([["/books/v3/vendorpayments/4600009", "pdf"]]);
+    expect(Buffer.from(r.body).subarray(0, 5).toString()).toBe("%PDF-");
+    expect(zcalls.map((c) => [c.path, c.query.get("accept")])).toEqual([["/books/v3/vendorpayments/4600009", null]]);
 
     zohoMode = "missing";
     const gone = await company.get(`/api/app/documents/${pm}/pdf`);

@@ -192,6 +192,14 @@ export class ZohoBooksClient {
     return (await this.request("GET", `${path}/${encodeURIComponent(id)}`, { accept: "pdf" }, true)) as Buffer;
   }
 
+  /** One payment made with the bills it paid (GET /vendorpayments/{id}), for the Payment Voucher. */
+  async vendorPayment(id: string): Promise<Record<string, any>> {
+    const body = (await this.request("GET", `/vendorpayments/${encodeURIComponent(id)}`, {}, false)) as Record<string, unknown>;
+    const p = body.vendorpayment;
+    if (!p || typeof p !== "object") throw new ZohoApiError("Zoho didn't return the payment");
+    return p as Record<string, any>;
+  }
+
   /**
    * Sets the invoice's PDF template (PUT /invoices/{id}/templates/{template_id}, scope invoices.UPDATE).
    * Zoho has no way to pick a template when downloading, so this changes the invoice in Zoho too.
