@@ -33,10 +33,12 @@ import { vendorpayments } from "../zoho/modules/vendorpayments.js";
  *     "queued" (so a double click can't send twice), plans a time for each (spaced a random 10-20 s
  *     apart, after anything of the company already planned), and queues one `wa.send` job per row.
  *     The first starts after the Undo window.
+ *     After WA_SEND_BATCH_SIZE sends in a row the plan takes a break of about WA_SEND_BREAK_MINUTES.
  *  2. undoBatch: puts rows of a batch that haven't started back to their earlier status.
  *  3. SendWorker.process (the job): one send at a time per company, at least the minimum gap after
- *     the previous one. Downloads the PDF from Zoho (memory only), checks the number is on
- *     WhatsApp, sends the PDF with the message as its caption, and records the message id.
+ *     the previous one, and the break if one is due (the job is then queued again for its end).
+ *     Downloads the PDF from Zoho (memory only), checks the number is on WhatsApp, sends the PDF
+ *     with the message as its caption, and records the message id.
  *  4. Receipts from the linked device move the row sent → delivered → read (never backwards).
  */
 
@@ -132,6 +134,9 @@ export interface SendOptions {
   undoSeconds: number;
   minGapSeconds: number;
   maxGapSeconds: number;
+  /** Sends in a row before a break (0 = no breaks), and the break. */
+  batchSize: number;
+  breakMinutes: number;
   dailyLimit: number;
   remainingToday: number;
   whatsapp: string;
@@ -168,6 +173,8 @@ export async function sendOptions(db: Db, env: Env, wa: WaSessions, scope: SendS
     undoSeconds: env.WA_SEND_UNDO_SECONDS,
     minGapSeconds: env.WA_SEND_MIN_GAP_SECONDS,
     maxGapSeconds: env.WA_SEND_MAX_GAP_SECONDS,
+    batchSize: env.WA_SEND_BATCH_SIZE,
+    breakMinutes: env.WA_SEND_BREAK_MINUTES,
     dailyLimit: env.WA_DAILY_SEND_LIMIT,
     remainingToday: Math.max(0, env.WA_DAILY_SEND_LIMIT - used),
     whatsapp: live.state,
@@ -178,6 +185,41 @@ export async function sendOptions(db: Db, env: Env, wa: WaSessions, scope: SendS
 
 const gapMs = (env: Env, rand: () => number) =>
   Math.round((env.WA_SEND_MIN_GAP_SECONDS + rand() * (env.WA_SEND_MAX_GAP_SECONDS - env.WA_SEND_MIN_GAP_SECONDS)) * 1000);
+
+// ── batches: a break after WA_SEND_BATCH_SIZE invoices and documents in a row ──
+
+type BatchEnv = Pick<Env, "WA_SEND_BATCH_SIZE" | "WA_SEND_BREAK_MINUTES">;
+/** The shortest pause that counts as a break (a break is WA_SEND_BREAK_MINUTES ±1/6). */
+export const minBreakMs = (env: BatchEnv) => Math.round(env.WA_SEND_BREAK_MINUTES * 60_000 * (5 / 6));
+export const sendBreakMs = (env: BatchEnv, rand: () => number) => Math.round(env.WA_SEND_BREAK_MINUTES * 60_000 * (5 / 6 + rand() / 3));
+
+/**
+ * Sends in the run that a send at `at` would join: `timesDesc` (newest first) counted back to the
+ * first pause of at least `minBreak`. 0 when `at` itself comes after such a pause.
+ */
+export function runLength(timesDesc: number[], at: number, minBreak: number): number {
+  if (!timesDesc.length || at - timesDesc[0]! >= minBreak) return 0;
+  let n = 1;
+  while (n < timesDesc.length && timesDesc[n - 1]! - timesDesc[n]! < minBreak) n++;
+  return n;
+}
+
+/** The company's latest send times (ms, newest first): sent ones, and with `planned` the queued ones too. */
+async function recentSendTimes(db: Pick<Db, "query">, companyId: string, limit: number, planned: boolean): Promise<number[]> {
+  const queued = planned
+    ? `union all select send_at from invoices where company_id = $1 and send_status in ('queued', 'sending') and send_at is not null
+       union all select send_at from documents where company_id = $1 and send_status in ('queued', 'sending') and send_at is not null`
+    : "";
+  const { rows } = await db.query<{ t: Date }>(
+    `select t from (
+       select sent_at as t from invoices where company_id = $1 and sent_at is not null
+       union all select sent_at from documents where company_id = $1 and sent_at is not null
+       ${queued}) x
+      order by t desc limit $2`,
+    [companyId, limit],
+  );
+  return rows.map((r) => new Date(r.t).getTime());
+}
 
 /** Queues invoices. */
 export async function queueSends(
@@ -313,8 +355,19 @@ async function queueRows(
 
     const now = new Date(last[0]!.now).getTime();
     let at = Math.max(now + env.WA_SEND_UNDO_SECONDS * 1000, last[0]!.at ? new Date(last[0]!.at).getTime() + gapMs(env, rand) : 0);
+    // Batches: counted on from what was sent and planned last (invoices and documents together).
+    const batch = env.WA_SEND_BATCH_SIZE;
+    const times = batch ? await recentSendTimes(t, companyId, batch, true) : [];
+    let run = batch ? runLength(times, at, minBreakMs(env)) : 0;
+    let prevAt = times[0] ?? 0;
     const plan = rows.map((r, i) => {
       if (i > 0) at += gapMs(env, rand);
+      if (batch && run >= batch) {
+        at = Math.max(at, prevAt + sendBreakMs(env, rand));
+        run = 0;
+      }
+      run++;
+      prevAt = at;
       return { id: r.id, prev: r.prev, at: new Date(at).toISOString() };
     });
     await t.query(
@@ -620,6 +673,10 @@ export const pdfFileName = (prefix: string, n: string) => `${prefix}-${n.replace
  * Runs `wa.send` jobs. Keeps sends of one company strictly one after another, at least the
  * minimum gap apart (even if jobs pile up after a restart), and handles WhatsApp receipts.
  */
+/** What a `wa.send` job did. deferred = a batch break was due: the send is queued again for its end. */
+export type SendOutcome = "sent" | "skipped" | "retry" | "failed" | "deferred";
+const DEFERRED = Symbol("deferred");
+
 export class SendWorker {
   private chains = new Map<string, Promise<unknown>>();
   private lastSent = new Map<string, number>();
@@ -662,7 +719,7 @@ export class SendWorker {
   }
 
   /** One job. Never throws for send problems: they are saved on the invoice or document. */
-  process(job: SendJob): Promise<"sent" | "skipped" | "retry" | "failed"> {
+  process(job: SendJob): Promise<SendOutcome> {
     const prev = this.chains.get(job.companyId) ?? Promise.resolve();
     const run = prev.catch(() => {}).then(() => this.processNow(job));
     this.chains.set(job.companyId, run);
@@ -681,14 +738,15 @@ export class SendWorker {
     return rows.length > 0;
   }
 
-  private async processNow(job: SendJob): Promise<"sent" | "skipped" | "retry" | "failed"> {
-    let row: Claimed | undefined;
+  private async processNow(job: SendJob): Promise<SendOutcome> {
+    let row: Claimed | undefined | typeof DEFERRED;
     try {
       row = await this.claim(job);
     } catch (err) {
       // Nothing has been sent yet (e.g. the database was briefly unavailable): try again shortly.
       return this.retryBeforeSend(job, err);
     }
+    if (row === DEFERRED) return "deferred"; // a break is due: queued again for its end
     if (!row) return "skipped"; // undone (which forgets a typed number), or handled by another job
     const out = await this.sendClaimed(job, row);
     // Sent or failed for good: the typed number isn't needed any more. A retry keeps it.
@@ -717,8 +775,11 @@ export class SendWorker {
     return "retry";
   }
 
-  /** Waits for this company's gap, then moves the row queued → sending. Undefined when it's no longer queued. */
-  private async claim(job: SendJob): Promise<Claimed | undefined> {
+  /**
+   * Waits for this company's gap, then moves the row queued → sending. Undefined when it's no longer
+   * queued; DEFERRED when a batch break is due (the send is queued again for its end).
+   */
+  private async claim(job: SendJob): Promise<Claimed | undefined | typeof DEFERRED> {
     const { db } = this;
     if (!(await this.stillQueued(job))) return undefined;
 
@@ -734,11 +795,44 @@ export class SendWorker {
     const wait = this.lastSent.get(job.companyId)! + gapMs(this.env, this.rand) - Date.now();
     if (wait > 0) await this.sleep(wait);
 
+    // The plan has the breaks; this keeps them when sends ran late or piled up (after a restart, a retry).
+    const breakEnd = await this.breakDue(job.companyId);
+    if (breakEnd !== null) return this.defer(job, breakEnd);
+
     const row = await (job.kind === "document" ? this.claimDocument(job) : this.claimInvoice(job));
     if (!row || !job.typedNumber) return row;
     // Only the typed number: never fall back to the saved one.
     const phone = typedNumber(job.companyId, job.batchId, jobRowId(job));
     return { ...row, phone, typedLost: !phone };
+  }
+
+  /** When the batch break ends, if one is due before the next send; null when it may go now. */
+  private async breakDue(companyId: string): Promise<number | null> {
+    const batch = this.env.WA_SEND_BATCH_SIZE;
+    if (!batch) return null;
+    const times = await recentSendTimes(this.db, companyId, batch, false);
+    if (runLength(times, Date.now(), minBreakMs(this.env)) < batch) return null;
+    // The same end for every send that waits for this break (from the last send's time), so they keep their order.
+    const r = (times[0]! % 997) / 997;
+    return times[0]! + sendBreakMs(this.env, () => r);
+  }
+
+  /** Queues the same send again for the end of the break (no attempt used) and moves its planned time. */
+  private async defer(job: SendJob, at: number): Promise<typeof DEFERRED> {
+    const kind = jobKind(job);
+    const id = jobRowId(job);
+    if (job.typedNumber) {
+      const phone = typedNumber(job.companyId, job.batchId, id);
+      if (phone) holdTypedNumber(job.companyId, job.batchId, id, phone, new Date(at));
+    }
+    const next = await this.jobs.enqueueSend(job, new Date(at));
+    await this.db.query(
+      `update ${T[kind].table} set send_at = $3, send_job_id = $4
+        where id = $1 and company_id = $2 and send_status = 'queued' and send_batch_id = $5`,
+      [id, job.companyId, new Date(at), next, job.batchId],
+    );
+    this.deps.log?.info({ companyId: job.companyId, until: new Date(at).toISOString() }, `${kind} send waits for a batch break`);
+    return DEFERRED;
   }
 
   private async claimInvoice(job: SendJob & { invoiceId: string }): Promise<Claimed | undefined> {

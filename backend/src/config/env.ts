@@ -110,6 +110,12 @@ const EnvSchema = z
     /** Sends from one company go one at a time, a random 10-20 s apart (lowers the risk of a ban). */
     WA_SEND_MIN_GAP_SECONDS: int(10, 1),
     WA_SEND_MAX_GAP_SECONDS: int(20, 1),
+    /**
+     * Invoices and documents in a row before a break (0 = no breaks): after that many sends with no
+     * pause of about WA_SEND_BREAK_MINUTES between them, the next waits for one (±1/6 at random).
+     */
+    WA_SEND_BATCH_SIZE: int(30, 0),
+    WA_SEND_BREAK_MINUTES: int(60, 1),
     /** Invoices one company may send in any 24 hours. */
     WA_DAILY_SEND_LIMIT: int(200),
 

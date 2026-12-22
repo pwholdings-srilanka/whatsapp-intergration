@@ -6,7 +6,7 @@ import { encryptSecret } from "../src/lib/crypto.js";
 import { HttpError } from "../src/lib/errors.js";
 import { resetZohoThrottle } from "../src/lib/zohoBooks.js";
 import { InlineJobs } from "../src/services/jobs.js";
-import { SendWorker, applyReceipt, classifySendError, receiptStatus, recoverStuckSends } from "../src/services/send.js";
+import { SendWorker, applyReceipt, classifySendError, receiptStatus, recoverStuckSends, runLength } from "../src/services/send.js";
 import { forgetTypedNumber, typedNumbersHeld } from "../src/services/typedNumbers.js";
 import type { WaSessions, WaState } from "../src/services/waSessions.js";
 import { createTestDb, testEnv, TEST_ENV_VARS, useOrg } from "./helpers.js";
@@ -68,8 +68,8 @@ function fakeFetch(input: string | URL | Request, init: RequestInit = {}): Promi
 }
 
 const sleeps: number[] = [];
-function worker(over: Partial<{ rand: () => number }> = {}) {
-  return new SendWorker(db, env, wa as unknown as WaSessions, jobs, {
+function worker(over: Partial<{ rand: () => number; env: typeof env }> = {}) {
+  return new SendWorker(db, over.env ?? env, wa as unknown as WaSessions, jobs, {
     zoho: { minIntervalMs: 0, sleep: async () => {} },
     sleep: async (ms) => {
       sleeps.push(ms);
@@ -243,6 +243,68 @@ describe("POST /api/app/invoices/send", () => {
       whatsapp: "connected",
       zohoTemplate: { id: "777", name: "Classic" },
     });
+  });
+});
+
+describe("batch breaks (WA_SEND_BATCH_SIZE in a row, then WA_SEND_BREAK_MINUTES)", () => {
+  const MIN = 60_000;
+
+  it("counts the sends in a row back to the last pause of a break", () => {
+    const now = 1_000 * MIN;
+    expect(runLength([], now, 50 * MIN)).toBe(0);
+    expect(runLength([now - MIN, now - 2 * MIN, now - 3 * MIN], now, 50 * MIN)).toBe(3);
+    expect(runLength([now - MIN, now - 2 * MIN, now - 90 * MIN, now - 91 * MIN], now, 50 * MIN)).toBe(2); // a break before these two
+    expect(runLength([now - 60 * MIN, now - 61 * MIN], now, 50 * MIN)).toBe(0); // the break is happening now
+  });
+
+  it("plans a break after every batch, counting what was sent just before", async () => {
+    const { id, company, ids } = await setup();
+    const small = createApp({ env: testEnv({ WA_SEND_BATCH_SIZE: "2", WA_SEND_BREAK_MINUTES: "60" }), db, jobs, wa: wa as unknown as WaSessions });
+    const agent = request.agent(small);
+    await useOrg(db, agent, id);
+    agent.jar.setCookies(company.jar.getCookies({ domain: "127.0.0.1", path: "/", secure: false, script: false }));
+    // One invoice went out a minute ago: the batch of 2 has room for one more.
+    await db.query("update invoices set sent_at = now() - interval '1 minute' where id = $1", [ids.f]);
+    const res = await agent.post("/api/app/invoices/send").send({ invoiceIds: [ids.a, ids.b, ids.c], body: BODY });
+    expect(res.status).toBe(202);
+    const times = jobs.sends.map((s) => s.startAfter.getTime()).sort((x, y) => x - y);
+    expect(times).toHaveLength(3);
+    expect(times[1]! - times[0]!).toBeGreaterThanOrEqual(50 * MIN); // the 1st ends the batch; the 2nd waits for the break
+    expect(times[1]! - times[0]!).toBeLessThanOrEqual(70 * MIN + 20_000);
+    expect(times[2]! - times[1]!).toBeLessThanOrEqual(20_000); // the 3rd is in the new batch
+  });
+
+  it("a send that comes due during a break waits for its end, keeping its attempt", async () => {
+    const { company, ids } = await setup();
+    await company.post("/api/app/invoices/send").send({ invoiceIds: [ids.a], body: BODY });
+    // Two sends just went out (e.g. from another window): with batches of 2, a break is due.
+    await db.query("update invoices set sent_at = now() - interval '2 minutes' where id = $1", [ids.f]);
+    await db.query("update invoices set sent_at = now() - interval '1 minute' where id = $1", [ids.b]);
+    const w = worker({ env: testEnv({ WA_SEND_BATCH_SIZE: "2", WA_SEND_BREAK_MINUTES: "60" }) });
+    const job = jobs.sends[0]!.job;
+    expect(await w.process(job)).toBe("deferred");
+    expect(wa.sent).toHaveLength(0);
+    expect(jobs.sends).toHaveLength(2);
+    const next = jobs.sends[1]!;
+    expect(next.job).toMatchObject({ attempt: 1 });
+    const wait = next.startAfter.getTime() - Date.now();
+    expect(wait).toBeGreaterThan(45 * MIN);
+    expect(wait).toBeLessThan(70 * MIN);
+    const row = await inv(ids.a);
+    expect(row.send_status).toBe("queued");
+    expect(row.send_at!.getTime()).toBe(next.startAfter.getTime());
+
+    // After the break it goes.
+    await db.query("update invoices set sent_at = sent_at - interval '2 hours' where id = any($1::uuid[])", [[ids.f, ids.b]]);
+    expect(await w.process(next.job)).toBe("sent");
+    expect(wa.sent).toHaveLength(1);
+  });
+
+  it("WA_SEND_BATCH_SIZE=0 turns breaks off", async () => {
+    const { company, ids } = await setup();
+    await db.query("update invoices set sent_at = now() - interval '1 minute' where id = any($1::uuid[])", [[ids.f, ids.b]]);
+    await company.post("/api/app/invoices/send").send({ invoiceIds: [ids.a], body: BODY });
+    expect(await worker({ env: testEnv({ WA_SEND_BATCH_SIZE: "0" }) }).process(jobs.sends[0]!.job)).toBe("sent");
   });
 });
 
